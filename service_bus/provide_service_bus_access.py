@@ -6,6 +6,9 @@ import os
 import subprocess
 
 
+DEFAULT_MESSAGE_TTL_MINUTES = 10
+
+
 class AZError(Exception):
     pass
 
@@ -37,6 +40,29 @@ def add_permission(app_id, scope, role, tmp_dir):
     az(*args, file=rsp_file)
 
 
+def get_topic_subscription_names(azure_subscription_id, resource_group,
+        namespace, topic):
+    names = az('servicebus', 'topic', 'subscription', 'list',
+        f'--subscription={azure_subscription_id}',
+        f'--resource-group={resource_group}',
+        f'--namespace-name={namespace}', f'--topic-name={topic}',
+        '--query=[].name', '--output=tsv')
+    return (names or '').split()
+
+
+def create_topic_subscription(azure_subscription_id, resource_group,
+        namespace, topic, name, message_ttl_minutes, tmp_dir):
+    rsp_file = os.path.join(tmp_dir,
+        f'{namespace}-{topic}-{name}-subscription-create-rsp.json')
+    az('servicebus', 'topic', 'subscription', 'create',
+        f'--subscription={azure_subscription_id}',
+        f'--resource-group={resource_group}',
+        f'--namespace-name={namespace}', f'--topic-name={topic}',
+        f'--name={name}',
+        f'--default-message-time-to-live=PT{message_ttl_minutes}M',
+        file=rsp_file)
+
+
 def get_assignee_display_name(app_id, is_human_user):
     if is_human_user:
         lookup_commands = [
@@ -63,7 +89,9 @@ def get_assignee_display_name(app_id, is_human_user):
 
 
 def confirm_planned_changes(app_id, dev_or_prod, access_type, resource_group,
-        namespace, assignments, is_human_user):
+        namespace, assignments, is_human_user, subscription_name=None,
+        message_ttl_minutes=None, topics_to_subscribe=(),
+        topics_already_subscribed=()):
     principal_type = 'human user' if is_human_user else 'app registration'
     display_name = get_assignee_display_name(app_id, is_human_user)
 
@@ -79,6 +107,16 @@ def confirm_planned_changes(app_id, dev_or_prod, access_type, resource_group,
             assignments, start=1):
         print(f"    {index}. Role: {role}")
         print(f"       Target: {summary_target}")
+    if topics_to_subscribe:
+        print("  Topic subscriptions to create:")
+        for index, topic in enumerate(topics_to_subscribe, start=1):
+            print(f"    {index}. Name: {subscription_name}")
+            print(f"       Topic: {topic}")
+            print("       Default message TTL: "
+                f"{message_ttl_minutes} minutes")
+    for topic in topics_already_subscribed:
+        print(f"  Subscription '{subscription_name}' already exists under "
+            f"topic '{topic}'; leaving it unchanged.")
     print()
 
     answer = input("Proceed? [Y/n]: ").strip().lower()
@@ -90,7 +128,8 @@ def get_service_bus_details(dev_or_prod):
 
 
 def run(app_id, dev_or_prod, topics, is_human_user=False,
-        access_type='receiver'):
+        access_type='receiver', subscription_name=None,
+        message_ttl_minutes=DEFAULT_MESSAGE_TTL_MINUTES):
     subscription_id, resource_group, namespace = get_service_bus_details(
         dev_or_prod)
 
@@ -115,6 +154,19 @@ def run(app_id, dev_or_prod, topics, is_human_user=False,
             raise ValueError(
                 "Namespace-wide receiver permission (topics=['*']) is only "
                 "allowed for the dev service bus.")
+
+    # A receiver reads from a subscription under the topic, never from the
+    # topic itself, so optionally create that subscription as well.
+    if subscription_name:
+        if access_type != 'receiver':
+            raise ValueError(
+                "A subscription can only be created for receiver access.")
+        if namespace_wide_receiver:
+            raise ValueError(
+                "A subscription cannot be created for namespace-wide "
+                "permission (topics=['*']).")
+        if message_ttl_minutes < 1:
+            raise ValueError("message_ttl_minutes must be at least 1.")
 
     tmp_dir = '/tmp'
 
@@ -153,14 +205,36 @@ def run(app_id, dev_or_prod, topics, is_human_user=False,
                     f"topic '{topic}' under service bus namespace '{namespace}'",
                     topic_scope))
 
+    topics_to_subscribe = []
+    topics_already_subscribed = []
+    if subscription_name:
+        for topic in topics:
+            existing_names = get_topic_subscription_names(subscription_id,
+                resource_group, namespace, topic)
+            # Service bus entity names are case-insensitive.
+            if subscription_name.lower() in (
+                    name.lower() for name in existing_names):
+                topics_already_subscribed.append(topic)
+            else:
+                topics_to_subscribe.append(topic)
+
     if not confirm_planned_changes(app_id, dev_or_prod, access_type,
-            resource_group, namespace, assignments, is_human_user):
+            resource_group, namespace, assignments, is_human_user,
+            subscription_name, message_ttl_minutes, topics_to_subscribe,
+            topics_already_subscribed):
         print("Cancelled.")
         return
 
     for role, _summary_target, success_target, scope in assignments:
         add_permission(app_id, scope, role, tmp_dir)
         print(f"Added role '{role}' for {success_target}")
+
+    for topic in topics_to_subscribe:
+        create_topic_subscription(subscription_id, resource_group, namespace,
+            topic, subscription_name, message_ttl_minutes, tmp_dir)
+        print(f"Created subscription '{subscription_name}' for topic "
+            f"'{topic}' under service bus namespace '{namespace}' "
+            f"(default message TTL: {message_ttl_minutes} minutes)")
 
 
 def main():
@@ -209,7 +283,25 @@ def main():
         print("No topics specified. Exiting.")
         return
 
-    run(app_id, dev_or_prod, topics, is_human_user, access_type)
+    subscription_name = None
+    message_ttl_minutes = DEFAULT_MESSAGE_TTL_MINUTES
+    if access_type == 'receiver' and '*' not in topics:
+        subscription_name = input(
+            "Enter subscription name to create under each topic "
+            "(leave empty to skip): ").strip()
+        if subscription_name:
+            ttl_input = input(
+                "Enter default message TTL in minutes "
+                f"[{DEFAULT_MESSAGE_TTL_MINUTES}]: ").strip()
+            if ttl_input:
+                if not ttl_input.isdigit() or int(ttl_input) < 1:
+                    print("Error: TTL must be a whole number of minutes, "
+                        "at least 1.")
+                    return
+                message_ttl_minutes = int(ttl_input)
+
+    run(app_id, dev_or_prod, topics, is_human_user, access_type,
+        subscription_name or None, message_ttl_minutes)
 
 
 if __name__ == '__main__':
